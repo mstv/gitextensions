@@ -3,6 +3,7 @@ using System.Text;
 using GitCommands;
 using GitCommands.Git.Extensions;
 using GitCommands.Logging;
+using GitCommands.Utils;
 using GitExtensions.Extensibility;
 using GitExtUtils;
 using GitExtUtils.GitUI.Theming;
@@ -150,9 +151,13 @@ public sealed class PlainTextConsoleCommandRunner : ContainerControl, IPlainText
                 WorkingDirectory = workDir
             };
 
+            const string envVarNameGitTerminalPrompt = "GIT_TERMINAL_PROMPT";
+            envVariables[envVarNameGitTerminalPrompt] = "1";
+            envVariables.ForwardEnvironmentVariableToWsl(workDir, envVarNameGitTerminalPrompt);
+
             foreach ((string name, string value) in envVariables)
             {
-                startInfo.EnvironmentVariables.Add(name, value);
+                startInfo.EnvironmentVariables[name] = value;
             }
 
             _process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
