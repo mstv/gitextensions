@@ -436,7 +436,7 @@ public class FormBrowseTests
     {
         _referenceRepository.CreateCommit("Commit1", "Commit1");
         bool logCaptureCallStacks = AppSettings.LogCaptureCallStacks;
-        AppSettings.LogCaptureCallStacks = true;
+        AppSettings.LogCaptureCallStacks.Value = true;
         CommandLog.Clear();
 
         try
@@ -450,7 +450,7 @@ public class FormBrowseTests
         }
         finally
         {
-            AppSettings.LogCaptureCallStacks = logCaptureCallStacks;
+            AppSettings.LogCaptureCallStacks.Value = logCaptureCallStacks;
         }
 
         CommandLog.Commands.Should().Contain(entry => !entry.IsOnMainThread && entry.Arguments.Contains("log "), "the commands of the form must have been logged");
