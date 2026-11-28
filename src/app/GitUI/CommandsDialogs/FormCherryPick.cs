@@ -73,8 +73,8 @@ public partial class FormCherryPick : GitExtensionsDialog
 
     private void SaveSettings()
     {
-        AppSettings.CommitAutomaticallyAfterCherryPick = cbxAutoCommit.Checked;
-        AppSettings.AddCommitReferenceToCherryPick = cbxAddReference.Checked;
+        AppSettings.CommitAutomaticallyAfterCherryPick.Value = cbxAutoCommit.Checked;
+        AppSettings.AddCommitReferenceToCherryPick.Value = cbxAddReference.Checked;
     }
 
     private void OnRevisionChanged()

@@ -1099,7 +1099,9 @@ public partial class FileViewer : GitModuleControl
 
     private async Task ShowOrDeferAsync(long contentLength, Func<Task> showFunc)
     {
-        const long maxLength = 5 * 1024 * 1024;
+        // 0 means the file size limit is disabled
+        int maxMb = AppSettings.MaxDiffFileSizeMb;
+        long maxLength = maxMb == 0 ? long.MaxValue : maxMb * 1024 * 1024;
 
         if (contentLength > maxLength)
         {
@@ -2141,7 +2143,7 @@ public partial class FileViewer : GitModuleControl
     private void ContinuousScrollToolStripMenuItemClick(object sender, EventArgs e)
     {
         automaticContinuousScrollToolStripMenuItem.Checked = !automaticContinuousScrollToolStripMenuItem.Checked;
-        AppSettings.AutomaticContinuousScroll = automaticContinuousScrollToolStripMenuItem.Checked;
+        AppSettings.AutomaticContinuousScroll.Value = automaticContinuousScrollToolStripMenuItem.Checked;
     }
 
     private void ShowNonprintableCharactersToolStripMenuItemClick(object sender, EventArgs e)
@@ -2338,5 +2340,9 @@ public partial class FileViewer : GitModuleControl
             ThreadHelper.JoinableTaskFactory.Run(
                 () => fileViewer.ViewPatchAsync(f, text, line: null, openWithDifftool));
         }
+
+        internal Task ShowOrDeferAsync(long contentLength, Func<Task> showFunc) => _fileViewer.ShowOrDeferAsync(contentLength, showFunc);
+
+        public bool IsShowDeferred => _fileViewer._deferShowFunc is not null;
     }
 }
