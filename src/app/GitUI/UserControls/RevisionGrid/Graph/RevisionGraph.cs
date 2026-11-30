@@ -337,7 +337,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
             }
         }
 
-        if (LanePriorities(revision.Refs).Any())
+        if (revision.Refs.Count > 0 && LanePriorities(revision.Refs).Any())
         {
             // The revision has a ref which matches a reserved lane name.
             // This typically affects the layout of reserved lanes, so invalidate the whole graph.
@@ -1291,7 +1291,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
         // This is not expected to be a common issue (primarily inserting artificial,
         // topo order and tests).
         // Not fully optimized, invalidate the complete cache instead of only the rows after the index.
-        _orderedRowCacheInvalidFromScore = minScore;
+        _orderedRowCacheInvalidFromScore = Math.Min(_orderedRowCacheInvalidFromScore, minScore);
 
         return _orderedNodesCacheInvalid;
     }
