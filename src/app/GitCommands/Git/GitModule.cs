@@ -328,7 +328,7 @@ public sealed partial class GitModule : IGitModule
         string dirPath = dir.EnsureTrailingPathSeparator();
         string path = dirPath + ".git";
 
-        if (Directory.Exists(path) || File.Exists(path))
+        if (File.Exists(path) || (Directory.Exists(path) && File.Exists(Path.Join(path, "HEAD"))))
         {
             return true;
         }
@@ -1240,7 +1240,16 @@ public sealed partial class GitModule : IGitModule
         }
 
         GitArgumentBuilder args = new("submodule") { "status" };
-        ExecutionResult result = GitExecutable.Execute(args);
+
+        // `git submodule status` fails if .gitmodules does not map a gitlink recorded in the index,
+        // e.g. when an entry lacks its "path" key. Do not let the dialog crash then, but still report
+        // the well-configured submodules git listed before it failed. The others are only traced.
+        ExecutionResult result = GitExecutable.Execute(args, throwOnErrorExit: false);
+        if (!result.ExitedSuccessfully)
+        {
+            Trace.WriteLine($"{nameof(GetSubmodulesInfo)}: git {args} failed with exit code {result.ExitCodeDisplay}, the list of submodules may be incomplete:\n{result.StandardError}");
+        }
+
         LazyStringSplit lines = result.StandardOutput.LazySplit('\n');
 
         string? lastLine = null;
@@ -2086,9 +2095,14 @@ public sealed partial class GitModule : IGitModule
 
     public IReadOnlyList<string> GetRemoteNames()
     {
-        return GitExecutable
-            .Execute("remote")
-            .StandardOutput
+        ExecutionResult result = GitExecutable.Execute("remote", throwOnErrorExit: false);
+        if (!result.ExitedSuccessfully)
+        {
+            Trace.WriteLine($"Failed to get remotes: {result.AllOutput}");
+            return [];
+        }
+
+        return result.StandardOutput
             .LazySplit('\n', StringSplitOptions.RemoveEmptyEntries)
             .ToList();
     }
@@ -2096,10 +2110,13 @@ public sealed partial class GitModule : IGitModule
     public async Task<IReadOnlyList<Remote>> GetRemotesAsync()
     {
         ExecutionResult result = await GitExecutable.ExecuteAsync(new GitArgumentBuilder("remote") { "-v" }, throwOnErrorExit: false);
-        ////TODO: Handle non-empty result.StandardError if not result.ExitedSuccessfully
-        return result.ExitedSuccessfully
-            ? ParseRemotes(result)
-            : [];
+        if (!result.ExitedSuccessfully)
+        {
+            Trace.WriteLine($"Failed to get remotes: {result.AllOutput}");
+            return [];
+        }
+
+        return ParseRemotes(result);
 
         IReadOnlyList<Remote> ParseRemotes(ExecutionResult result)
         {
