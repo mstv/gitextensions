@@ -15,13 +15,7 @@ namespace GitUI.ConsoleEmulation.Mintty;
 /// </summary>
 internal sealed class MinttyKeyboardHook : IDisposable
 {
-    private const uint _altContextBit = 1u << 29;
-    private const nuint _keyDownMessage = 0x0100;
-    private const int _keyPressedMask = 0x8000;
-    private const nuint _keyUpMessage = 0x0101;
-    private const nuint _sysKeyDownMessage = 0x0104;
-    private const nuint _sysKeyUpMessage = 0x0105;
-    private const uint _scanCodeShift = 16;
+    internal const uint InterceptedKeyMessage = System.NativeMethods.WM_APP + 1;
 
     private readonly HashSet<VIRTUAL_KEY> _consumedKeyDowns = [];
     private readonly Func<HWND> _getFormWindow;
@@ -29,6 +23,7 @@ internal sealed class MinttyKeyboardHook : IDisposable
     private HHOOK _hook;
     private readonly HOOKPROC _hookProc;
     private readonly bool _interceptTabPress;
+    private readonly HashSet<VIRTUAL_KEY> _pressedModifiers = [];
 
     public MinttyKeyboardHook(Func<HWND> getFormWindow, Func<HWND> getMinttyWindow, bool interceptTabPress)
     {
@@ -53,6 +48,16 @@ internal sealed class MinttyKeyboardHook : IDisposable
         // its callback is dispatched on the installing (UI) thread.
         HINSTANCE module = new(Marshal.GetHINSTANCE(typeof(MinttyKeyboardHook).Module));
         _hook = PInvoke.SetWindowsHookEx(WINDOWS_HOOK_ID.WH_KEYBOARD_LL, _hookProc, module, 0);
+
+        // Modifiers pressed before installation would otherwise stay unknown until released and pressed again.
+        _pressedModifiers.Clear();
+        foreach (VIRTUAL_KEY modifier in (ReadOnlySpan<VIRTUAL_KEY>)[VIRTUAL_KEY.VK_LCONTROL, VIRTUAL_KEY.VK_RCONTROL, VIRTUAL_KEY.VK_LSHIFT, VIRTUAL_KEY.VK_RSHIFT])
+        {
+            if (PInvoke.GetAsyncKeyState((int)modifier) < 0)
+            {
+                _pressedModifiers.Add(modifier);
+            }
+        }
     }
 
     public void Uninstall()
@@ -65,7 +70,12 @@ internal sealed class MinttyKeyboardHook : IDisposable
         PInvoke.UnhookWindowsHookEx(_hook);
         _hook = HHOOK.Null;
         _consumedKeyDowns.Clear();
+        _pressedModifiers.Clear();
     }
+
+    private bool IsCtrlDown => _pressedModifiers.Contains(VIRTUAL_KEY.VK_LCONTROL) || _pressedModifiers.Contains(VIRTUAL_KEY.VK_RCONTROL);
+
+    private bool IsShiftDown => _pressedModifiers.Contains(VIRTUAL_KEY.VK_LSHIFT) || _pressedModifiers.Contains(VIRTUAL_KEY.VK_RSHIFT);
 
     private LRESULT HookProc(int code, WPARAM messageId, LPARAM hookData)
     {
@@ -77,24 +87,24 @@ internal sealed class MinttyKeyboardHook : IDisposable
         return PInvoke.CallNextHookEx(_hook, code, messageId, hookData);
     }
 
-    private static bool IsAltGrOrCtrlDown()
-        => (PInvoke.GetKeyState((int)VIRTUAL_KEY.VK_CONTROL) & _keyPressedMask) != 0;
-
-    private static bool IsFocusedWindow(HWND window)
+    private static unsafe bool IsFocusedWindow(HWND window)
     {
-        GUITHREADINFO info = new() { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        GUITHREADINFO info = new() { cbSize = (uint)sizeof(GUITHREADINFO) };
 
         // Thread id 0 queries the foreground thread.
         return PInvoke.GetGUIThreadInfo(0, ref info) && info.hwndFocus == window;
     }
 
+    private Keys GetModifiers(bool altDown)
+        => (IsCtrlDown ? Keys.Control : Keys.None) | (IsShiftDown ? Keys.Shift : Keys.None) | (altDown ? Keys.Alt : Keys.None);
+
     private bool ShouldIntercept(VIRTUAL_KEY key, bool altDown)
     {
         if (key is VIRTUAL_KEY.VK_TAB)
         {
-            // Tab and Shift+Tab must reach the shell for tab completion in the console tab.
+            // Unmodified Tab must reach the shell for tab completion; Ctrl+Tab switches tabs.
             // Alt+Tab is handled by the OS.
-            return _interceptTabPress && !altDown;
+            return !altDown && (_interceptTabPress || IsCtrlDown);
         }
 
         if (key is >= VIRTUAL_KEY.VK_F1 and <= VIRTUAL_KEY.VK_F24)
@@ -103,18 +113,18 @@ internal sealed class MinttyKeyboardHook : IDisposable
         }
 
         // Ctrl + digit is used for focus control. Ctrl+Alt is AltGr, i.e. text input.
-        if (key is >= VIRTUAL_KEY.VK_0 and <= VIRTUAL_KEY.VK_9 && !altDown && IsAltGrOrCtrlDown())
+        if (key is >= VIRTUAL_KEY.VK_0 and <= VIRTUAL_KEY.VK_9 && IsCtrlDown && !altDown)
         {
             return true;
         }
 
         // Alt + character (mnemonic). Ctrl+Alt is AltGr, i.e. text input.
-        return altDown && !IsAltGrOrCtrlDown() && key is not (VIRTUAL_KEY.VK_MENU or VIRTUAL_KEY.VK_LMENU or VIRTUAL_KEY.VK_RMENU);
+        return altDown && !IsCtrlDown && key is (>= VIRTUAL_KEY.VK_A and <= VIRTUAL_KEY.VK_Z) or (>= VIRTUAL_KEY.VK_0 and <= VIRTUAL_KEY.VK_9);
     }
 
     private unsafe bool TryHandle(WPARAM messageId, LPARAM hookData)
     {
-        if (messageId.Value is not (_keyDownMessage or _sysKeyDownMessage or _keyUpMessage or _sysKeyUpMessage))
+        if (messageId.Value is not ((nuint)System.NativeMethods.WM_KEYDOWN or (nuint)System.NativeMethods.WM_SYSKEYDOWN or (nuint)System.NativeMethods.WM_KEYUP or (nuint)System.NativeMethods.WM_SYSKEYUP))
         {
             return false;
         }
@@ -124,6 +134,25 @@ internal sealed class MinttyKeyboardHook : IDisposable
         bool altDown = (data->flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_ALTDOWN) != 0;
         bool isKeyUp = (data->flags & KBDLLHOOKSTRUCT_FLAGS.LLKHF_UP) != 0;
 
+        // The low-level hook observes all keyboard input, unlike GetKeyState which is per thread.
+        VIRTUAL_KEY modifier = key switch
+        {
+            VIRTUAL_KEY.VK_CONTROL => VIRTUAL_KEY.VK_LCONTROL,
+            VIRTUAL_KEY.VK_SHIFT => VIRTUAL_KEY.VK_LSHIFT,
+            _ => key,
+        };
+        if (modifier is VIRTUAL_KEY.VK_LCONTROL or VIRTUAL_KEY.VK_RCONTROL or VIRTUAL_KEY.VK_LSHIFT or VIRTUAL_KEY.VK_RSHIFT)
+        {
+            if (isKeyUp)
+            {
+                _pressedModifiers.Remove(modifier);
+            }
+            else
+            {
+                _pressedModifiers.Add(modifier);
+            }
+        }
+
         // Swallow the matching key-up independent of current focus and modifiers
         // so no window ever sees an unpaired event.
         if (isKeyUp)
@@ -131,9 +160,13 @@ internal sealed class MinttyKeyboardHook : IDisposable
             return _consumedKeyDowns.Remove(key);
         }
 
+        if (!ShouldIntercept(key, altDown))
+        {
+            return false;
+        }
+
         HWND minttyWindow = _getMinttyWindow();
         if (minttyWindow.IsNull
-            || !ShouldIntercept(key, altDown)
             || !IsFocusedWindow(minttyWindow))
         {
             return false;
@@ -147,11 +180,11 @@ internal sealed class MinttyKeyboardHook : IDisposable
 
         _consumedKeyDowns.Add(key);
 
-        // Posting (not sending) lets the message loop run the regular WinForms pre-processing:
-        // dialog keys (Tab), shortcuts (ProcessCmdKey) and mnemonics.
-        nuint message = altDown ? _sysKeyDownMessage : _keyDownMessage;
-        nint keyDownLParam = (nint)(1u | (data->scanCode << (int)_scanCodeShift) | (altDown ? _altContextBit : 0));
-        PInvoke.PostMessage(formWindow, (uint)message, (nuint)key, keyDownLParam);
+        // Posting (not sending) avoids re-entering the hook. The modifiers are carried explicitly,
+        // as WinForms reads them from the keyboard state of its own thread, which mintty does not update.
+        Keys keyData = (Keys)(int)key | GetModifiers(altDown);
+        nuint message = (nuint)(altDown ? System.NativeMethods.WM_SYSKEYDOWN : System.NativeMethods.WM_KEYDOWN);
+        PInvoke.PostMessage(formWindow, InterceptedKeyMessage, (nuint)(uint)keyData, (nint)message);
 
         return true;
     }
