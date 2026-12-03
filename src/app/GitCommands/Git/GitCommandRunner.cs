@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitUI;
@@ -16,6 +16,14 @@ public sealed class GitCommandRunner : IGitCommandRunner
         _defaultEncoding = defaultEncoding;
     }
 
+    internal void EnsureRedirected(bool redirectOutput)
+    {
+        if (!redirectOutput)
+        {
+            throw new InvalidOperationException("Since Git 2.56, commands may fail without output redirection. Please report the callstack!");
+        }
+    }
+
     public IProcess RunDetached(
         CancellationToken cancellationToken,
         ArgumentString arguments = default,
@@ -25,6 +33,7 @@ public sealed class GitCommandRunner : IGitCommandRunner
         Encoding? outputEncoding = null,
         bool throwOnErrorExit = true)
     {
+        EnsureRedirected(redirectOutput);
         if (outputEncoding is null && redirectOutput)
         {
             outputEncoding = _defaultEncoding();
@@ -40,10 +49,12 @@ public sealed class GitCommandRunner : IGitCommandRunner
         bool redirectOutput = false,
         Encoding? outputEncoding = null)
     {
+        EnsureRedirected(redirectOutput);
         ThreadHelper.FileAndForget(async () =>
             {
                 using IProcess process = RunDetached(CancellationToken.None, arguments, createWindow, redirectInput, redirectOutput, outputEncoding);
-                await process.WaitForExitAsync();
+                Task drainOutput = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
+                await Task.WhenAll(drainOutput, process.WaitForExitAsync());
             });
     }
 }
