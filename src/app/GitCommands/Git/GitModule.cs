@@ -3712,7 +3712,7 @@ public sealed partial class GitModule : IGitModule
             AddWslToolCommand(args, "difftool", customTool);
         }
 
-        GetToolCommandRunner(customTool).RunDetached(args);
+        GetToolCommandRunner(customTool).RunDetached(args, redirectOutput: true);
     }
 
     /// <summary>
@@ -3742,7 +3742,7 @@ public sealed partial class GitModule : IGitModule
             AddWslToolCommand(args, "difftool", customTool);
         }
 
-        GetToolCommandRunner(customTool).RunDetached(args);
+        GetToolCommandRunner(customTool).RunDetached(args, redirectOutput: true);
     }
 
     public ObjectId RevParse(string? revisionExpression)
