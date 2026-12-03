@@ -78,6 +78,12 @@ public class RevisionGraph : IRevisionGraphRowProvider
     private int _orderedRowCacheInvalidFromScore = int.MaxValue;
 
     /// <summary>
+    /// <see langword="true"/> if <see cref="_orderedRowCache"/> contains all rows and their straightening
+    /// has been finished, i.e. including the last rows, which are straightened only when loading is completed.
+    /// </summary>
+    private bool _orderedRowCacheStraightenedCompletely;
+
+    /// <summary>
     /// The row index of the revision that owns each reserved lane, by lane index.
     /// </summary>
     private int[] _firstIndexForReservedLane = [];
@@ -106,6 +112,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
         _orderedNodesCacheInvalid = true;
         _orderedRowCache.Clear();
         _orderedRowCacheInvalidFromScore = int.MaxValue;
+        _orderedRowCacheStraightenedCompletely = false;
         _firstIndexForReservedLane = [];
         _firstIndexForReservedLaneInvalidCount = 0;
         Config = new();
@@ -142,7 +149,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
     public int GetCachedCount()
     {
         int cachedCount = _orderedRowCache.Count;
-        if (cachedCount == 0 || IsRowCacheDirty(BuildOrderedNodesCache(int.MaxValue)))
+        if (cachedCount == 0 || IsRowCacheDirty(BuildOrderedNodesCache(int.MaxValue), _orderedRowCacheInvalidFromScore))
         {
             return 0;
         }
@@ -150,7 +157,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
         // _loadingCompleted is true when all revisions have been added to _revisionByObjectId.
         // Return the full number of rows only if the straightening of segments has finished, too.
         // Else do not show rows yet which might be affected by the straightening of segments.
-        return _loadingCompleted && cachedCount == Count ? cachedCount : Math.Max(0, cachedCount - _straightenLookAhead);
+        return _loadingCompleted && cachedCount == Count && _orderedRowCacheStraightenedCompletely ? cachedCount : Math.Max(0, cachedCount - _straightenLookAhead);
     }
 
     /// <summary>
@@ -200,8 +207,12 @@ public class RevisionGraph : IRevisionGraphRowProvider
             lastToCacheRowIndex = Math.Min(lastToCacheRowIndex, maxRowIndex);
         }
 
+        // Take over the pending row cache invalidation before the ordered nodes are fetched.
+        // The ordered nodes then reflect all score changes covered by invalidFromScore.
+        // Score changes by a concurrent Add() after this point are kept for the next call.
+        int invalidFromScore = Interlocked.Exchange(ref _orderedRowCacheInvalidFromScore, int.MaxValue);
         ImmutableArray<RevisionGraphRevision> orderedNodesCache = BuildOrderedNodesCache(currentRowIndex);
-        BuildOrderedRowCache(orderedNodesCache, lastToCacheRowIndex, cancellationToken);
+        BuildOrderedRowCache(orderedNodesCache, lastToCacheRowIndex, invalidFromScore, cancellationToken);
     }
 
     public bool IsRowRelative(int row)
@@ -247,7 +258,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
     public IRevisionGraphRow? GetSegmentsForRow(int row)
     {
         ImmutableArray<RevisionGraphRevision> localOrderedNodesCache = BuildOrderedNodesCache(row);
-        if (IsRowCacheDirty(localOrderedNodesCache) || row < 0 || row >= _orderedRowCache.Count)
+        if (IsRowCacheDirty(localOrderedNodesCache, _orderedRowCacheInvalidFromScore) || row < 0 || row >= _orderedRowCache.Count)
         {
             return null;
         }
@@ -411,19 +422,19 @@ public class RevisionGraph : IRevisionGraphRowProvider
     /// Check if the row cache is dirty by comparing to the ordered node cache.
     /// </summary>
     /// <param name="orderedNodesCache">The ordered nodes cache.</param>
+    /// <param name="invalidFromScore">The row cache is dirty if it contains scores at or above this value.</param>
     /// <returns><see langword="true"/> if the row cache is dirty; otherwise <see langword="false"/>.</returns>
-    private bool IsRowCacheDirty(ImmutableArray<RevisionGraphRevision> orderedNodesCache)
+    private bool IsRowCacheDirty(ImmutableArray<RevisionGraphRevision> orderedNodesCache, int invalidFromScore)
     {
         if (_orderedRowCache.Count == 0)
         {
-            _orderedRowCacheInvalidFromScore = int.MaxValue;
             return false;
         }
 
         // We need bounds checking on orderedNodesCache. It should be always larger then the orderedRowCache,
         // but another thread could clear the orderedNodesCache while another is building orderedRowCache.
         // This is not a problem, since all methods use local instances of those caches. We do need to invalidate.
-        if (_orderedRowCacheInvalidFromScore <= _orderedRowCache[^1].Revision.Score || _orderedRowCache.Count > orderedNodesCache.Length)
+        if (invalidFromScore <= _orderedRowCache[^1].Revision.Score || _orderedRowCache.Count > orderedNodesCache.Length)
         {
             return true;
         }
@@ -437,7 +448,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
             || _orderedRowCache[0].Revision != orderedNodesCache[0];
     }
 
-    private void BuildOrderedRowCache(ImmutableArray<RevisionGraphRevision> orderedNodesCache, int lastToCacheRowIndex, CancellationToken cancellationToken)
+    private void BuildOrderedRowCache(ImmutableArray<RevisionGraphRevision> orderedNodesCache, int lastToCacheRowIndex, int invalidFromScore, CancellationToken cancellationToken)
     {
         bool orderSegments = Config.ReduceGraphCrossings;
 
@@ -445,9 +456,9 @@ public class RevisionGraph : IRevisionGraphRowProvider
         int lastOrderedNodeIndex = orderedNodesCount - 1;
         bool loadingCompleted = _loadingCompleted;
         _orderedRowCache.Capacity = orderedNodesCount;
-        if (IsRowCacheDirty(orderedNodesCache))
+        if (IsRowCacheDirty(orderedNodesCache, invalidFromScore))
         {
-            _orderedRowCacheInvalidFromScore = int.MaxValue;
+            _orderedRowCacheStraightenedCompletely = false;
             _orderedRowCache.Clear();
         }
 
@@ -459,7 +470,10 @@ public class RevisionGraph : IRevisionGraphRowProvider
         }
 
         int startIndex = _orderedRowCache.Count;
-        if (startIndex > lastToCacheRowIndex)
+
+        // All rows may have been cached before loading was completed. Then the last rows still need to be straightened.
+        bool finalStraighteningPending = loadingCompleted && lastToCacheRowIndex == lastOrderedNodeIndex && !_orderedRowCacheStraightenedCompletely;
+        if (startIndex > lastToCacheRowIndex && !finalStraighteningPending)
         {
             return;
         }
@@ -500,7 +514,12 @@ public class RevisionGraph : IRevisionGraphRowProvider
             .Select((firstIndex, priority) => (firstIndex, priority))
             .ToDictionary(x => x.firstIndex, x => x.priority);
 
-        SelectSegmentsInReservedLane();
+        // The selection is stored in the segments, so it needs to be repeated only
+        // if the reserved lanes have been recomputed or the row cache is restarted, not when the row cache is extended.
+        if (firstIndexForReservedLaneInvalidCount > 0 || startIndex == 0)
+        {
+            SelectSegmentsInReservedLane();
+        }
 
         for (int nextIndex = startIndex; nextIndex <= lastToCacheRowIndex; ++nextIndex)
         {
@@ -713,6 +732,8 @@ public class RevisionGraph : IRevisionGraphRowProvider
             StraightenDiagonals(straightenDiagonalsStartIndex, straightenDiagonalsLastIndex, lastLookAheadIndex: lastToCacheRowIndex, straightenDiagonalsLookAhead,
                 _orderedRowCache, Config.StraightenGraphSegmentsLimit);
         }
+
+        _orderedRowCacheStraightenedCompletely = loadingCompleted;
 
         return;
 
@@ -1284,6 +1305,10 @@ public class RevisionGraph : IRevisionGraphRowProvider
             if (localOrderedNodesCache.Length > 0 && minScore <= localOrderedNodesCache[^1].Score)
             {
                 _orderedNodesCacheInvalid = true;
+
+                // Existing nodes are reordered (e.g. by Insert() or out-of-order parents),
+                // so the row indexes of the reserved lane owners may have shifted.
+                Interlocked.Increment(ref _firstIndexForReservedLaneInvalidCount);
             }
         }
 
