@@ -1672,6 +1672,10 @@ Suitable for some config files modified locally.</source>
         <source>Toggle 'Find in commit files using git-grep'</source>
         <target />
       </trans-unit>
+      <trans-unit id="btnLabels.ToolTipText">
+        <source>Temporary labels for files (hotkeys 1-9, 0 clears)</source>
+        <target />
+      </trans-unit>
       <trans-unit id="btnOnlyA.Text">
         <source>A</source>
         <target />
@@ -1740,6 +1744,14 @@ Suitable for some config files modified locally.</source>
         <source>Cherr&amp;y pick changes</source>
         <target />
       </trans-unit>
+      <trans-unit id="tsmiClearAllTemporaryLabels.Text">
+        <source>Clear all labels</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiClearTemporaryLabel.Text">
+        <source>Clear label (0)</source>
+        <target />
+      </trans-unit>
       <trans-unit id="tsmiCommitSubmoduleChanges.Text">
         <source>&amp;Commit submodule changes</source>
         <target />
@@ -1782,6 +1794,10 @@ Suitable for some config files modified locally.</source>
       </trans-unit>
       <trans-unit id="tsmiEditWorkingDirectoryFile.Text">
         <source>&amp;Edit working directory file</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiEnableTemporaryLabels.Text">
+        <source>&amp;Enable temporary labels</source>
         <target />
       </trans-unit>
       <trans-unit id="tsmiFileHistory.Text">
@@ -1964,6 +1980,42 @@ Suitable for some config files modified locally.</source>
         <source>Stop tracking this file</source>
         <target />
       </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel1.Text">
+        <source>Toggle label 1</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel2.Text">
+        <source>Toggle label 2</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel3.Text">
+        <source>Toggle label 3</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel4.Text">
+        <source>Toggle label 4</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel5.Text">
+        <source>Toggle label 5</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel6.Text">
+        <source>Toggle label 6</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel7.Text">
+        <source>Toggle label 7</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel8.Text">
+        <source>Toggle label 8</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="tsmiTemporaryLabel9.Text">
+        <source>Toggle label 9</source>
+        <target />
+      </trans-unit>
       <trans-unit id="tsmiToolbar.Text">
         <source>&amp;Toolbar</source>
         <target />
@@ -2088,6 +2140,10 @@ Suitable for some config files modified locally.</source>
         <source>&amp;Replace...</source>
         <target />
       </trans-unit>
+      <trans-unit id="resetHunkToolStripMenuItem.Text">
+        <source>Reset hunk</source>
+        <target />
+      </trans-unit>
       <trans-unit id="resetSelectedLinesToolStripMenuItem.Text">
         <source>Reset selected line(s)</source>
         <target />
@@ -2132,12 +2188,20 @@ Suitable for some config files modified locally.</source>
         <source>Show synta&amp;x highlighting</source>
         <target />
       </trans-unit>
+      <trans-unit id="stageHunkToolStripMenuItem.Text">
+        <source>Stage hunk</source>
+        <target />
+      </trans-unit>
       <trans-unit id="stageSelectedLinesToolStripMenuItem.Text">
         <source>Stage selected line(s)</source>
         <target />
       </trans-unit>
       <trans-unit id="treatAllFilesAsTextToolStripMenuItem.Text">
         <source>&amp;Treat all files as text</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="unstageHunkToolStripMenuItem.Text">
+        <source>Unstage hunk</source>
         <target />
       </trans-unit>
       <trans-unit id="unstageSelectedLinesToolStripMenuItem.Text">
@@ -10739,6 +10803,14 @@ Remote: {1}</source>
         <source>Reset changes</source>
         <target />
       </trans-unit>
+      <trans-unit id="_resetHunk.Text">
+        <source>Reset hunk</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="_resetHunkConfirmation.Text">
+        <source>Are you sure you want to reset the changes in the hunk?</source>
+        <target />
+      </trans-unit>
       <trans-unit id="_resetSelectedLines.Text">
         <source>Reset selected line(s)</source>
         <target />
@@ -10866,6 +10938,10 @@ the last selected commit.</source>
         <source>&amp;Sort order</source>
         <target />
       </trans-unit>
+      <trans-unit id="_stageHunk.Text">
+        <source>Stage hunk</source>
+        <target />
+      </trans-unit>
       <trans-unit id="_stageSelectedLines.Text">
         <source>Stage selected line(s)</source>
         <target />
@@ -10913,6 +10989,10 @@ Yes, I allow telemetry!</source>
       </trans-unit>
       <trans-unit id="_uninterestingDiffOmitted.Text">
         <source>Uninteresting diff hunks are omitted.</source>
+        <target />
+      </trans-unit>
+      <trans-unit id="_unstageHunk.Text">
+        <source>Unstage hunk</source>
         <target />
       </trans-unit>
       <trans-unit id="_unstageSelectedLines.Text">
