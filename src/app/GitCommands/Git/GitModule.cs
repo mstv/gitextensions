@@ -1,4 +1,4 @@
-﻿using System.Buffers;
+using System.Buffers;
 using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -2281,7 +2281,9 @@ public sealed partial class GitModule : IGitModule
 
     private List<GitWorktree> ParseWorktrees(string output, char separator)
     {
-        List<GitWorktree> worktrees = [];
+        // Parse all records first, then check existence in parallel: a single dead UNC path
+        // must not serialize N blocking Directory.Exists probes (see #13059).
+        List<GitWorktree> records = [];
 
         string? path = null;
         string? sha1 = null;
@@ -2342,6 +2344,14 @@ public sealed partial class GitModule : IGitModule
 
         AddWorktree();
 
+        bool[] exists = PathUtil.CheckExistsInParallel(records.Select(record => record.Path), Directory.Exists);
+
+        List<GitWorktree> worktrees = new(records.Count);
+        for (int i = 0; i < records.Count; i++)
+        {
+            worktrees.Add(records[i] with { IsDeleted = !exists[i] });
+        }
+
         return worktrees;
 
         void AddWorktree()
@@ -2351,11 +2361,9 @@ public sealed partial class GitModule : IGitModule
                 return;
             }
 
-            string fullPath = GetWindowsPath(path);
-            bool isDeleted = !Directory.Exists(fullPath);
-            worktrees.Add(new GitWorktree(fullPath, headType, sha1, branch, isDeleted)
+            records.Add(new GitWorktree(GetWindowsPath(path), headType, sha1, branch, IsDeleted: false)
             {
-                IsMain = worktrees.Count == 0,
+                IsMain = records.Count == 0,
                 IsLocked = isLocked,
                 LockReason = lockReason,
                 IsPrunable = prunableReason is not null,
