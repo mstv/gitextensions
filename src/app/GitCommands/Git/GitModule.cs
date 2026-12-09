@@ -1,4 +1,4 @@
-using System.Buffers;
+﻿using System.Buffers;
 using System.Collections.Frozen;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -2468,7 +2468,7 @@ public sealed partial class GitModule : IGitModule
             outputEncoding: LosslessEncoding,
             stripAnsiEscapeCodes: !useGitColoring,
             throwOnErrorExit: false,
-            cancellationToken: cancellationToken);
+            cancellationToken: CancellationToken.None);
         if (!result.ExitedSuccessfully)
         {
             return (Patch: null, ErrorMessage: $"{result.StandardError}{Environment.NewLine}Git command (exit code: {result.ExitCodeDisplay}): {args}{Environment.NewLine}");
