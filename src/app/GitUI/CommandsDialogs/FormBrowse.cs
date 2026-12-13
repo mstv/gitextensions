@@ -479,7 +479,7 @@ public sealed partial class FormBrowse : GitModuleForm, IBrowseRepo
     {
         RefreshGitStatusMonitor();
 
-        if (AppSettings.RefreshArtificialCommitOnApplicationActivated)
+        if (AppSettings.RefreshArtificialCommitOnApplicationActivated && !Application.OpenForms.OfType<FormCommit>().Any())
         {
             if (CommitInfoTabControl.SelectedTab == DiffTabPage)
             {
