@@ -20,7 +20,7 @@ public class RevisionGraphTests
     {
         AppSettings.MergeGraphLanesHavingCommonParent.Value = false;
         AppSettings.StraightenGraphDiagonals.Value = false;
-        AppSettings.ReservedLanesBranchNames = "main[^/]*|master[^/]*;dev[^/]*";
+        AppSettings.ReservedLanesBranchNames.Value = "main[^/]*|master[^/]*;dev[^/]*";
     }
 
     private void Setup(bool mergeGraphLanesHavingCommonParent, bool finishLoading = false, IEnumerable<GitRevision>? revisions = null)
@@ -282,7 +282,7 @@ public class RevisionGraphTests
     {
         AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
 
-        AppSettings.ReservedLanesBranchNames = "A;B;C;D";
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C;D";
         await VerifyGraphLayoutAsync(" 1  2:1  3:1,2  4:1:D  5:3 6:5:B 7:5:A 8:1:C ");
     }
 
@@ -374,6 +374,51 @@ public class RevisionGraphTests
     }
 
     [Test]
+    public void Add_should_invalidate_the_graph_only_for_the_first_ref_of_a_reserved_lane()
+    {
+        // No reordering look-ahead, so that rows can be cached up to the last added revision
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = true;
+
+        IGitModule module = Substitute.For<IGitModule>();
+        ObjectId[] ids = [.. Enumerable.Range(0, 4).Select(_ => ObjectId.Random())];
+        RevisionGraph graph = new();
+
+        AddRevision(0, "main");
+        CacheAll();
+
+        // Another ref for the main lane, below its first node: the reserved lanes are not changed
+        AddRevision(1, "main-old").Should().BeFalse();
+        graph.GetSegmentsForRow(0).Should().NotBeNull();
+        CacheAll();
+
+        // The first ref for the dev lane: the reserved lanes are changed
+        AddRevision(2, "dev").Should().BeTrue();
+        graph.GetSegmentsForRow(0).Should().BeNull();
+        CacheAll();
+
+        // No reserved lane ref
+        AddRevision(3, "feature").Should().BeFalse();
+        graph.GetSegmentsForRow(0).Should().NotBeNull();
+
+        bool AddRevision(int index, string branchName)
+        {
+            GitRevision revision = new(ids[index])
+            {
+                Subject = $"{index}",
+                ParentIds = index + 1 < ids.Length ? [ids[index + 1]] : [],
+                Refs = [new GitRef(module, ids[index], $"{GitRefName.RefsHeadsPrefix}{branchName}", remote: "")]
+            };
+            return graph.Add(revision);
+        }
+
+        void CacheAll()
+        {
+            graph.CacheTo(graph.Count - 1, graph.Count - 1);
+            graph.GetSegmentsForRow(graph.Count - 1).Should().NotBeNull();
+        }
+    }
+
+    [Test]
     public async Task MainGetsTheLeftmostLane_AddedConcurrentlyWithCacheTo([Values] bool mergeGraphLanesHavingCommonParent)
     {
         AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
@@ -395,6 +440,108 @@ public class RevisionGraphTests
     }
 
     [Test]
+    public void ReservedLanesOfClearedGraphAreNotUsedForNewGraph([Values] bool mergeGraphLanesHavingCommonParent)
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
+
+        RevisionGraph graph = new();
+        AddRevisions(graph, ("o1", [], null), ("o2", ["o1"], null), ("o3", ["o2"], "main"));
+        graph.LoadingCompleted();
+
+        // The graph is cleared and reloaded (without a reserved lane) while CacheTo() of the old graph is still running.
+        // The old CacheTo() then computes the reserved lanes of the old graph.
+        graph.GetTestAccessor().CacheTo(graph.Count - 1, graph.Count - 1, afterOrderedNodesCacheAcquired: () =>
+        {
+            graph.Clear();
+            AddRevisions(graph, ("n1", [], null), ("n2", ["n1"], null));
+            graph.LoadingCompleted();
+        });
+
+        int lastRowIndex = graph.Count - 1;
+        graph.CacheTo(lastRowIndex, lastRowIndex);
+
+        graph.GetCachedCount().Should().Be(2);
+        for (int rowIndex = 0; rowIndex < graph.Count; ++rowIndex)
+        {
+            IRevisionGraphRow row = graph.GetSegmentsForRow(rowIndex)!;
+            row.Segments.Should().NotContain(segment => segment.IsReservedLanePlaceholder, $"the new graph has no reserved lanes (row {rowIndex})");
+            row.GetCurrentRevisionLane().Should().Be(0);
+        }
+
+        static void AddRevisions(RevisionGraph graph, params (string Subject, string[] Parents, string? Branch)[] specs)
+        {
+            // The revisions are added newest first, like in the log
+            Dictionary<string, ObjectId> ids = specs.ToDictionary(spec => spec.Subject, _ => ObjectId.Random());
+            foreach ((string subject, string[] parents, string? branch) in specs.Reverse())
+            {
+                ObjectId id = ids[subject];
+                GitRevision revision = new(id) { Subject = subject, ParentIds = [.. parents.Select(parent => ids[parent])] };
+                if (branch is not null)
+                {
+                    revision.Refs = [new GitRef(Substitute.For<IGitModule>(), id, $"{GitRefName.RefsHeadsPrefix}{branch}", remote: "")];
+                }
+
+                graph.Add(revision);
+            }
+        }
+    }
+
+    [Test]
+    public void ReorderBeyondCachedRowsDoesNotGiveReservedLaneTwoOwners([Values] bool mergeGraphLanesHavingCommonParent)
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
+        AppSettings.ReservedLanesBranchNames.Value = "A.*";
+
+        Dictionary<string, ObjectId> ids = [];
+        RevisionGraph graph = new();
+        AddRevisions(graph, cacheBeforeReorder: true);
+        RevisionGraph expectedGraph = new();
+        AddRevisions(expectedGraph, cacheBeforeReorder: false);
+
+        VerifyGraphConsistency(graph);
+        graph.GetSegmentsForRow(0)!.Segments.Single(s => s.IsReservedLanePlaceholder).Parent.GitRevision!.Subject.Should().Be("Y");
+        AsciiGraphFor(graph).Should().Equal(AsciiGraphFor(expectedGraph));
+
+        void AddRevisions(RevisionGraph graph, bool cacheBeforeReorder)
+        {
+            // Log order, newest first. Enough commits on top so that X and Y are not cached by the first CacheTo().
+            const int topCount = 100;
+            for (int i = 0; i < topCount; ++i)
+            {
+                Add(graph, $"t{i}", i < topCount - 1 ? [$"t{i + 1}"] : []);
+            }
+
+            Add(graph, "X", ["Xp"], "A1");
+            Add(graph, "Y", ["Yp"], "A2");
+            Add(graph, "Yp", []);
+            Add(graph, "Xp", []);
+            if (cacheBeforeReorder)
+            {
+                graph.CacheTo(0, 0);
+                graph.GetSegmentsForRow(0)!.Segments.Single(s => s.IsReservedLanePlaceholder).Parent.GitRevision!.Subject.Should().Be("X");
+            }
+
+            // R is out of order: Its parent X is moved below it, so Y becomes the first revision for the reserved lane
+            Add(graph, "R", ["X"]);
+            graph.LoadingCompleted();
+            graph.CacheTo(graph.Count - 1, graph.Count - 1);
+        }
+
+        void Add(RevisionGraph graph, string subject, string[] parents, string? branch = null)
+        {
+            GitRevision revision = new(Id(subject)) { Subject = subject, ParentIds = [.. parents.Select(Id)] };
+            if (branch is not null)
+            {
+                revision.Refs = [new GitRef(Substitute.For<IGitModule>(), revision.ObjectId, $"{GitRefName.RefsHeadsPrefix}{branch}", remote: "")];
+            }
+
+            graph.Add(revision);
+        }
+
+        ObjectId Id(string subject) => ids.TryGetValue(subject, out ObjectId id) ? id : ids[subject] = ObjectId.Random();
+    }
+
+    [Test]
     public async Task MainGetsTheLeftmostLane_WithIsolatedNodes()
     {
         await VerifyGraphLayoutAsync(" 1  2::main  3 ");
@@ -403,9 +550,16 @@ public class RevisionGraphTests
     [Test]
     public async Task IsolatedNodeInTopRowDoesNotCrash([Values("main;dev", "dev;main")] string reservedLanes)
     {
-        AppSettings.ReservedLanesBranchNames = reservedLanes;
+        AppSettings.ReservedLanesBranchNames.Value = reservedLanes;
 
         await VerifyGraphLayoutAsync(" 1 2:1 3:2:dev 4:3 5::main ");
+    }
+
+    [Test]
+    public async Task MainRootStaysInMainLaneAboveUnrelatedDevHistory()
+    {
+        // main's root is above dev's first node, so the dev lane is still reserved there
+        await VerifyGraphLayoutAsync(" d1 d2:d1 d3:d2:dev m1 m2:m1 m3:m2:main ");
     }
 
     [Test]
@@ -467,7 +621,7 @@ public class RevisionGraphTests
         AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
         AppSettings.StraightenGraphDiagonals.Value = straightenGraphDiagonals;
 
-        AppSettings.ReservedLanesBranchNames = "A;B;C;D";
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C;D";
         await VerifyGraphLayoutAsync(" 1 2:1 3:2 4:2,3 5:1:C 6:4 7:6 8:6,7 9:8:A 10:1:B 11:1:D ");
     }
 
@@ -486,7 +640,7 @@ public class RevisionGraphTests
     [Test]
     public async Task OnlyBranchesGetReservedLanes()
     {
-        AppSettings.ReservedLanesBranchNames = "A.*;B.*;C.*;D.*";
+        AppSettings.ReservedLanesBranchNames.Value = "A.*;B.*;C.*;D.*";
         await VerifyGraphLayoutAsync(" 1::A(local)  2::refs/remotes/origin/B  3::refs/tags/C(tag)  4::refs/stash/D  5::E ");
     }
 
@@ -496,7 +650,7 @@ public class RevisionGraphTests
         AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
         AppSettings.StraightenGraphDiagonals.Value = straightenGraphDiagonals;
 
-        AppSettings.ReservedLanesBranchNames = "A;B;C;D";
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C;D";
         await VerifyGraphLayoutAsync(" 1 2:1 A:2:A D:A:D 3:2 4:3 b:1 B:b:B 5:b C:5:C 6:4 7:6 ");
     }
 
@@ -506,7 +660,7 @@ public class RevisionGraphTests
         AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
         AppSettings.StraightenGraphDiagonals.Value = straightenGraphDiagonals;
 
-        AppSettings.ReservedLanesBranchNames = "A;B;C;D";
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C;D";
         await VerifyGraphLayoutAsync(" 1 2:1 3:1 4:2 A:3:A D:A:D 5:4 6:1 B:6:B C:6:C 7:5 ");
     }
 
@@ -516,7 +670,7 @@ public class RevisionGraphTests
         AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
         AppSettings.StraightenGraphDiagonals.Value = straightenGraphDiagonals;
 
-        AppSettings.ReservedLanesBranchNames = "A;B;C";
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C";
         await VerifyGraphLayoutAsync(" 1 2:1:C 3:1:B 4:1:A ");
     }
 
@@ -527,14 +681,14 @@ public class RevisionGraphTests
         AppSettings.StraightenGraphDiagonals.Value = straightenGraphDiagonals;
 
         // Lane C is reserved until bottom of graph and should be empty also after reserved lanes A,B have collapsed to common history
-        AppSettings.ReservedLanesBranchNames = "A;B;C;D";
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C;D";
         await VerifyGraphLayoutAsync(" 1 c:1:C  2:1   3:1 4:1,3    5:4 6:4,5   7:2  8:6,7 b:8:B  a:8,b:A  d:a:D ");
     }
 
     [Test]
     public async Task MergesCanUseReservedLaneBeforeFirstNode_1()
     {
-        AppSettings.ReservedLanesBranchNames = "A;B;C";
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C";
         await VerifyGraphLayoutAsync(" 1 2:1 3:1 4:1 5:3:B 6:2 7:4 8:6,5:A 9:7:C");
     }
 
@@ -543,7 +697,7 @@ public class RevisionGraphTests
         [Values("A;B;C", "A;C;B", "B;A;C", "B;C;A", "C;A;B", "C;B;A", "A;B", "B;A", "B;C", "C;B", "B")] string reservedLanes)
     {
         AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
-        AppSettings.ReservedLanesBranchNames = reservedLanes;
+        AppSettings.ReservedLanesBranchNames.Value = reservedLanes;
 
         // Reserved lane B is merged into A and C.
         // When MergeGraphLanesHavingCommonParent is true, both merges should use B's lane above B.
@@ -556,11 +710,113 @@ public class RevisionGraphTests
         [Values("A;B;C", "A;C;B", "B;A;C", "B;C;A", "C;A;B", "C;B;A")] string reservedLanes)
     {
         AppSettings.MergeGraphLanesHavingCommonParent.Value = false;
-        AppSettings.ReservedLanesBranchNames = reservedLanes;
+        AppSettings.ReservedLanesBranchNames.Value = reservedLanes;
 
         // When A is on the next line above, the merge from B to A does not actually occupy B's lane.
         // So, we can let the merge to C use B's lane.
         await VerifyGraphLayoutAsync(" 1 2:1 3:1 4:1:B 5:2,4:A 6:3,4:C");
+    }
+
+    [Test]
+    public async Task MergesCanUseReservedLaneBeforeFirstNode_ChildInInheritedLane()
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = false;
+        AppSettings.ReservedLanesBranchNames.Value = "A;B";
+
+        // B is merged by 6 (A's first node) and by 4 (in A's lane by inheritance along the first parent chain).
+        // Both merge destinations are in the lane to the left of B, so the lower one (4) is the most counter-clockwise from B
+        // and may use B's lane.
+        await VerifyGraphLayoutAsync(" 1 2:1:B 3:1 4:3,2 5:4 6:5,2:A ");
+    }
+
+    [Test]
+    public async Task MergeFromReservedNodeFollowsCorrectLane([Values] bool mergeGraphLanesHavingCommonParent)
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
+        AppSettings.StraightenGraphDiagonals.Value = true;
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C;D";
+
+        await VerifyGraphLayoutAsync(" 1::A 2 3 4:1 5:1 6:4,1 7::D 8:5:C 9:7,6:B ");
+    }
+
+    [Test]
+    public async Task MergesCanUseReservedLaneBeforeFirstNode_SelectionChangedByLaterRef([Values] bool mergeGraphLanesHavingCommonParent)
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C";
+
+        // Reserved lane B is merged into C. Then A, which also merges B, is added above B and C.
+        // So B moves from the first to the second lane and the merge from B to A is selected instead.
+        // The previous selection must not keep its reserved lane.
+        // The older history p0..p54 lets the row cache be built during loading also if graph crossings are reduced (which needs a look-ahead).
+        string olderHistory = string.Join(" ", Enumerable.Range(0, 55).Select(i => i == 0 ? "p0" : $"p{i}:p{i - 1}"));
+        await VerifyGraphLayoutAsync($" {olderHistory} 1:p54 2:1 3:1 4:1 5:3:B 6:2 7:4 9:7,5:C ", onLoadingProgress: (graph, commitCount, loadingCompleted) =>
+        {
+            if (!loadingCompleted && graph.Count == commitCount)
+            {
+                GitRevision a = new(ObjectId.Random()) { Subject = "8", ParentIds = [GetObjectId(graph, "6"), GetObjectId(graph, "5")] };
+                a.Refs = [new GitRef(Substitute.For<IGitModule>(), a.ObjectId, $"{GitRefName.RefsHeadsPrefix}A", remote: "")];
+                graph.Add(a);
+            }
+        });
+    }
+
+    [Test]
+    public async Task ReservedLaneNodeIsNotMovedByJoiningMultiLaneCrossings([Values] bool mergeGraphLanesHavingCommonParent)
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
+        AppSettings.StraightenGraphDiagonals.Value = true;
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C";
+
+        // Joining the multi-lane crossings must not move the node c1 out of the reserved lane C.
+        // (Moving it made the straightening loop endlessly, too.)
+        await VerifyGraphLayoutAsync(" 0 1:0:C 2:1,0 3:0:A 4:3,0:B 8:4 ")
+            .WaitAsync(TimeSpan.FromSeconds(30));
+    }
+
+    [Test]
+    public async Task PlaceholderAfterIncomingSegmentDoesNotMakeTheNextSegmentPrimary([Values] bool mergeGraphLanesHavingCommonParent)
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
+        AppSettings.ReservedLanesBranchNames.Value = "A;B";
+
+        // In the row of 0, the placeholder of B comes after the segment from 2 (reserved lane A).
+        // Only the first visible segment ending at 0 may be ExclusiveOrPrimary, not also the one from 1.
+        await VerifyGraphLayoutAsync(" 0::B 1:0 2:0:A ");
+    }
+
+    [Test]
+    public async Task PlaceholderIsNotMergedIntoAnotherReservedLane()
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = true;
+        AppSettings.ReservedLanesBranchNames.Value = "A;C";
+
+        // Above 0, the placeholder of C must stay in its reserved lane,
+        // not be merged into the lane of the segment from 2 (reserved lane A) just because both end at 0.
+        await VerifyGraphLayoutAsync(" 0::C 1 2:0 3:1,0 4:2:A ");
+    }
+
+    [Test]
+    public async Task MovingNodeToItsReservedLaneDoesNotMoveOtherReservedLanes([Values] bool mergeGraphLanesHavingCommonParent)
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
+        AppSettings.StraightenGraphDiagonals.Value = true;
+        AppSettings.ReservedLanesBranchNames.Value = "A;B;C;D";
+
+        // Node 4 is moved right to B's lane. This must not move C's lane (5->1) and D's placeholder.
+        await VerifyGraphLayoutAsync(" 0::D 1 4::B 5:1:C 6::A ");
+    }
+
+    [Test]
+    public async Task DiagonalStraighteningDoesNotMoveReservedLanes([Values] bool mergeGraphLanesHavingCommonParent)
+    {
+        AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeGraphLanesHavingCommonParent;
+        AppSettings.StraightenGraphDiagonals.Value = true;
+        AppSettings.ReservedLanesBranchNames.Value = "A;B";
+
+        // Diagonal straightening below 4 must not move A's lane (its placeholder and the merge 4->0 using it) and B's lane (5->2).
+        // That made A's and B's lanes cross.
+        await VerifyGraphLayoutAsync(" 0::A 1:0 2 3 4:1,0 5:2:B 6 7:5 8:4 9:6 10:7 ");
     }
 
     [Test]
@@ -570,7 +826,7 @@ public class RevisionGraphTests
         [Values("A;B;C", "A;C;B", "B;A;C", "B;C;A", "C;A;B", "C;B;A")] string reservedLanes)
     {
         AppSettings.MergeGraphLanesHavingCommonParent.Value = mergeCommonParent;
-        AppSettings.ReservedLanesBranchNames = reservedLanes;
+        AppSettings.ReservedLanesBranchNames.Value = reservedLanes;
 
         string commitSpecs = " 1 2:1 3:1:C 4:1:B  _i:4 _w:_i " + (withLaterMerge ? " 5:2,4:A" : "");
 
@@ -1025,7 +1281,40 @@ public class RevisionGraphTests
         {
             IRevisionGraphRow row = graph.GetSegmentsForRow(rowIndex)!;
             List<int> usedLanes = row.Segments.Select(s => row.GetLaneForSegment(s).Index).Append(row.GetCurrentRevisionLane()).Distinct().ToList();
+            IReadOnlySet<int> gaps = ((RevisionGraphRow)row).GetTestAccessor().Gaps;
             row.GetLaneCount().Should().Be(usedLanes.Max() + 1);
+
+            // Unused lanes must be gaps, so that MoveLanesRight() stops at them
+            int[] unusedLanes = [.. Enumerable.Range(0, row.GetLaneCount()).Except(usedLanes)];
+            foreach (int unusedLane in unusedLanes)
+            {
+                gaps.Should().Contain(unusedLane, $"row {rowIndex} ({row.Revision.GitRevision?.Subject}) has unused lane {unusedLane}");
+            }
+
+            gaps.Should().BeInAscendingOrder();
+        }
+
+        // Verify that nodes in a reserved lane stay in it (e.g. are not moved by straightening)
+        for (int rowIndex = 0; rowIndex < graph.GetCachedCount(); ++rowIndex)
+        {
+            IRevisionGraphRow row = graph.GetSegmentsForRow(rowIndex)!;
+            RevisionGraphSegment? firstParentSegment = row.Segments.FirstOrDefault(s => s.Child == row.Revision && s.Parent == row.Revision.Parents.FirstOrDefault());
+            if (firstParentSegment?.ReservedLaneIndex < int.MaxValue)
+            {
+                row.GetCurrentRevisionLane().Should().Be(firstParentSegment.ReservedLaneIndex, $"row {rowIndex} ({row.Revision.GitRevision?.Subject}) is in a reserved lane");
+            }
+
+            // Segments passing the row in a reserved lane (including placeholders) stay in it, e.g. when the node is moved to its lane.
+            // Exception: With MergeGraphLanesHavingCommonParent, segments may be merged into the lane of another segment with the same parent.
+            foreach (RevisionGraphSegment segment in row.Segments)
+            {
+                if (segment.ReservedLaneIndex < int.MaxValue && segment.Child != row.Revision && segment.Parent != row.Revision
+                    && !row.GetSegmentsForIndex(row.GetLaneForSegment(segment).Index).Any(other => other != segment && other.Parent == segment.Parent))
+                {
+                    row.GetLaneForSegment(segment).Index.Should().Be(segment.ReservedLaneIndex,
+                        $"row {rowIndex} ({row.Revision.GitRevision?.Subject}) is crossed by {segment.Child?.GitRevision?.Subject ?? "placeholder"}->{segment.Parent.GitRevision?.Subject} in a reserved lane");
+                }
+            }
         }
 
         if (!new RevisionGraphConfig().ReduceGraphCrossings)

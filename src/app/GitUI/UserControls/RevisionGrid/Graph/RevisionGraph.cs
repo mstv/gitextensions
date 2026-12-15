@@ -93,6 +93,18 @@ public class RevisionGraph : IRevisionGraphRowProvider
     /// </summary>
     private int _firstIndexForReservedLaneInvalidCount;
 
+    /// <summary>
+    ///  The merge segments which have been selected to use a reserved lane above the lane's first node.
+    ///  Their selection is undone before selecting again.
+    /// </summary>
+    private List<RevisionGraphSegment> _segmentsSelectedForReservedLane = [];
+
+    /// <summary>
+    ///  The priorities of the reserved lane names matched by the refs of the added revisions.
+    ///  Only accessed by <see cref="Add"/> (on the loading thread) and <see cref="Clear"/>.
+    /// </summary>
+    private readonly HashSet<int> _addedReservedLanePriorities = [];
+
     private int _straightenDiagonalsLookAhead => Config.StraightenGraphDiagonals ? _straightenLanesLookAhead / 2 : 0;
 
     /// <summary>
@@ -115,6 +127,8 @@ public class RevisionGraph : IRevisionGraphRowProvider
         _orderedRowCacheStraightenedCompletely = false;
         _firstIndexForReservedLane = [];
         _firstIndexForReservedLaneInvalidCount = 0;
+        _segmentsSelectedForReservedLane = [];
+        _addedReservedLanePriorities.Clear();
         Config = new();
     }
 
@@ -130,6 +144,11 @@ public class RevisionGraph : IRevisionGraphRowProvider
     /// "Cache" to prevent concurrent dictionary access.
     /// </summary>
     public int Count { get; private set; }
+
+    /// <summary>
+    /// <see langword="true"/> if all revisions have been added, i.e. <see cref="Count"/> is final.
+    /// </summary>
+    public bool IsLoadingCompleted => _loadingCompleted;
 
     public bool OnlyFirstParent { get; set; }
     public ObjectId HeadId { get; set; }
@@ -355,12 +374,22 @@ public class RevisionGraph : IRevisionGraphRowProvider
             }
         }
 
-        bool hasReservedLaneRef = revision.Refs.Count > 0 && LanePriorities(revision.Refs).Any();
+        // A revision is added below the existing revisions. So, its refs change the reserved lanes only
+        // if they match a reserved lane name which has not been matched before.
+        bool hasReservedLaneRef = false;
+        if (revision.Refs.Count > 0)
+        {
+            foreach (int priority in LanePriorities(revision.Refs).Values)
+            {
+                hasReservedLaneRef |= _addedReservedLanePriorities.Add(priority);
+            }
+        }
+
         if (hasReservedLaneRef)
         {
-            // The revision has a ref which matches a reserved lane name.
-            // This typically affects the layout of reserved lanes, so invalidate the whole graph.
-            minExistingScore = 0;
+            // This affects the lane indexes and the placeholders from the first row, so invalidate the whole graph.
+            // (Scores can be negative, e.g. for the artificial commits.)
+            minExistingScore = int.MinValue;
         }
 
         _revisionByObjectId.TryAdd(revision.ObjectId, revisionGraphRevision);
@@ -463,11 +492,17 @@ public class RevisionGraph : IRevisionGraphRowProvider
         int orderedNodesCount = orderedNodesCache.Length;
         int lastOrderedNodeIndex = orderedNodesCount - 1;
         bool loadingCompleted = _loadingCompleted;
-        _orderedRowCache.Capacity = orderedNodesCount;
         if (IsRowCacheDirty(orderedNodesCache, invalidFromScore))
         {
             _orderedRowCacheStraightenedCompletely = false;
             _orderedRowCache.Clear();
+        }
+
+        // The row cache can still contain more rows than the graph has nodes, e.g. rows of a cleared graph
+        // built by a CacheTo() that was running concurrently with Clear(). Setting a smaller capacity would throw.
+        if (_orderedRowCache.Capacity < orderedNodesCount)
+        {
+            _orderedRowCache.Capacity = orderedNodesCount;
         }
 
         int maxLastToCacheRowIndex = lastOrderedNodeIndex - (loadingCompleted || !orderSegments ? 0 : _orderSegmentsLookAhead);
@@ -488,7 +523,10 @@ public class RevisionGraph : IRevisionGraphRowProvider
             return;
         }
 
-        if (firstIndexForReservedLaneInvalidCount > 0)
+        // Recompute the reserved lanes also if the row cache is restarted: The row indexes may be outdated
+        // without an invalidation, e.g. if a CacheTo() running concurrently with Clear() computed them for the cleared graph.
+        bool recomputeReservedLanes = firstIndexForReservedLaneInvalidCount > 0 || startIndex == 0;
+        if (recomputeReservedLanes)
         {
             // Collect all refs for known revisions
             IReadOnlyList<IGitRef> refs = orderedNodesCache
@@ -523,10 +561,24 @@ public class RevisionGraph : IRevisionGraphRowProvider
             .ToDictionary(x => x.firstIndex, x => x.priority);
 
         // The selection is stored in the segments, so it needs to be repeated only
-        // if the reserved lanes have been recomputed or the row cache is restarted, not when the row cache is extended.
-        if (firstIndexForReservedLaneInvalidCount > 0 || startIndex == 0)
+        // if the reserved lanes have been recomputed, not when the row cache is extended.
+        if (recomputeReservedLanes)
         {
+            HashSet<RevisionGraphSegment> previouslySelectedSegments = [.. _segmentsSelectedForReservedLane];
             SelectSegmentsInReservedLane();
+
+            // The cached rows contain the placeholders and the selected segments of the previous computation.
+            // They are outdated if nodes beyond the cached rows have been reordered such that a reserved lane has
+            // a different first revision or the selection has changed. Then restart the row cache.
+            if (startIndex > 0
+                && (!_orderedRowCache[0].Segments.Where(s => s.IsReservedLanePlaceholder).OrderBy(s => s.ReservedLaneIndex).Select(s => s.Parent)
+                        .SequenceEqual(_firstIndexForReservedLane.Select(firstIndex => orderedNodesCache[firstIndex]))
+                    || !previouslySelectedSegments.SetEquals(_segmentsSelectedForReservedLane)))
+            {
+                _orderedRowCacheStraightenedCompletely = false;
+                _orderedRowCache.Clear();
+                startIndex = 0;
+            }
         }
 
         for (int nextIndex = startIndex; nextIndex <= lastToCacheRowIndex; ++nextIndex)
@@ -538,34 +590,27 @@ public class RevisionGraph : IRevisionGraphRowProvider
             RevisionGraphRevision revision = orderedNodesCache[nextIndex];
             RevisionGraphSegment[] revisionStartSegments = revision.GetStartSegments();
 
-            // Identify segments with a reserved lane, i.e. along the first parent chain from a node with a reserved lane.
-            if (revisionStartSegments.Length > 0)
-            {
-                RevisionGraphSegment firstStartSegment = revisionStartSegments[0];
-                firstStartSegment.ReservedLaneIndex = int.MaxValue;
+            // Reserved lane is propagated along the first parent chain from a node with a reserved lane.
+            // The propagation stops if revisionGoesInReservedLane; a new chain starts there.
 
-                if (revisionGoesInReservedLane)
+            if (reservedLaneForIndex.Count > 0 && !revisionGoesInReservedLane && nextIndex > 0)
+            {
+                laneForCurrentRevision = int.MaxValue;
+                foreach (RevisionGraphSegment prevRowSegment in _orderedRowCache[nextIndex - 1].Segments)
                 {
-                    // First parent segment gets the node's reserved lane
-                    firstStartSegment.ReservedLaneIndex = laneForCurrentRevision;
-                }
-                else if (nextIndex > 0)
-                {
-                    int count = _orderedRowCache[nextIndex - 1].Segments.Count;
-                    for (int i = 0; i < count; i++)
+                    if (prevRowSegment.Parent == revision && prevRowSegment.ReservedLaneIndex < laneForCurrentRevision)
                     {
-                        RevisionGraphSegment prevRowSegment = _orderedRowCache[nextIndex - 1].Segments[i];
-                        if (prevRowSegment.Parent == revision)
-                        {
-                            // Inherit reserved lane from segment ending in the node
-                            if (prevRowSegment.ReservedLaneIndex < firstStartSegment.ReservedLaneIndex)
-                            {
-                                firstStartSegment.ReservedLaneIndex = laneForCurrentRevision = prevRowSegment.ReservedLaneIndex;
-                                revisionGoesInReservedLane = true;
-                            }
-                        }
+                        // Inherit the (leftmost) reserved lane from segment ending in the node
+                        revisionGoesInReservedLane = true;
+                        laneForCurrentRevision = prevRowSegment.ReservedLaneIndex;
                     }
                 }
+            }
+
+            if (revisionStartSegments.Length > 0)
+            {
+                // Propagate the reserved lane to the first parent segment
+                revisionStartSegments[0].ReservedLaneIndex = revisionGoesInReservedLane ? laneForCurrentRevision : int.MaxValue;
             }
 
             if (orderSegments)
@@ -607,6 +652,9 @@ public class RevisionGraph : IRevisionGraphRowProvider
                     // will be inserted in the right position after the rest of the row has been built.
                     segmentsForNode = [];
                 }
+
+                // Derive the lane infos of the start segments from a real incoming segment rather than from a placeholder
+                bool nodeHasIncomingSegment = previousRevisionGraphRow.Segments.Any(s => s.Parent == revision && !s.IsReservedLanePlaceholder);
 
                 // Loop through all segments that do not end in the previous row
                 int prevRevisionSegmentCount = previousRevisionGraphRow.Segments.Count;
@@ -662,7 +710,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
                                 startSegment.LaneInfo = segment.LaneInfo;
                             }
                         }
-                        else
+                        else if (!segment.IsReservedLanePlaceholder || !nodeHasIncomingSegment)
                         {
                             startSegment.LaneInfo ??= segment.LaneInfo is null
                                     ? new LaneInfo(startSegment, prevSegment, nextSegment)
@@ -710,18 +758,20 @@ public class RevisionGraph : IRevisionGraphRowProvider
 
             // Ensure that all segments with a reserved lane are first, in the correct order.
             // The exception is incoming merges (from a reserved lane), which should stay in order at the revision node.
-            segments = [.. segments.OrderBy(s => s.IsIncomingMergeTo(revision) ? int.MaxValue : s.ReservedLaneIndex)];
+            // Segments ending in a reserved lane node belong in the node's lane, also if they come from another reserved lane.
+            segments = [.. segments.OrderBy(s => s switch {
+                _ when s.IsIncomingMergeTo(revision) => int.MaxValue,
+                _ when revisionGoesInReservedLane && s.Parent == revision => laneForCurrentRevision,
+                _ => s.ReservedLaneIndex
+            })];
 
-            RevisionGraphRow row = new(revision, segments, Config.MergeGraphLanesHavingCommonParent, revisionGoesInReservedLane);
-
-            // Prevent the revision node appearing too far left (may happen on lane reuse)
+            // Prevent the revision node appearing too far left (may happen on lane reuse).
+            // The row puts the node there without moving the lanes to its right, which may be reserved lanes.
             int minimumLane = revisionGoesInReservedLane
                 ? laneForCurrentRevision
                 : segments.Where(s => s.IsReservedLanePlaceholder).Select(s => s.ReservedLaneIndex + 1).Append(0).Max();
 
-            row.MoveLanesRight(row.GetCurrentRevisionLane(), minimumLane - row.GetCurrentRevisionLane());
-
-            _orderedRowCache.Add(row);
+            _orderedRowCache.Add(new RevisionGraphRow(revision, segments, Config.MergeGraphLanesHavingCommonParent, revisionGoesInReservedLane, minimumLane));
         }
 
         // Straightening does not apply to the first and the last row. The single node there shall not be moved.
@@ -730,7 +780,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
         loadingCompleted = loadingCompleted && lastToCacheRowIndex == lastOrderedNodeIndex;
         int straightenLanesStartIndex = Math.Max(1, startIndex - _straightenLanesLookAhead);
         int straightenLanesLastIndex = loadingCompleted ? lastToCacheRowIndex - 1 : lastToCacheRowIndex - _straightenLanesLookAhead;
-        StraightenLanes(straightenLanesStartIndex, straightenLanesLastIndex, lastLookAheadIndex: lastToCacheRowIndex, _orderedRowCache, Config.StraightenGraphSegmentsLimit, _firstIndexForReservedLane);
+        StraightenLanes(straightenLanesStartIndex, straightenLanesLastIndex, lastLookAheadIndex: lastToCacheRowIndex, _orderedRowCache, Config.StraightenGraphSegmentsLimit);
 
         int straightenDiagonalsLookAhead = _straightenDiagonalsLookAhead;
         if (straightenDiagonalsLookAhead > 0)
@@ -811,7 +861,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
                 })];
         }
 
-        static void StraightenLanes(int startIndex, int lastStraightenIndex, int lastLookAheadIndex, IReadOnlyList<RevisionGraphRow> localOrderedRowCache, int straightenGraphSegmentsLimit, int[] firstIndexForReservedLane)
+        static void StraightenLanes(int startIndex, int lastStraightenIndex, int lastLookAheadIndex, IReadOnlyList<RevisionGraphRow> localOrderedRowCache, int straightenGraphSegmentsLimit)
         {
             // Try to detect this:
             // | | |<-- previous lane
@@ -870,12 +920,6 @@ public class RevisionGraph : IRevisionGraphRowProvider
                     }
 
                     int straightenedCurrentLane = currentLane + 1;
-
-                    while (firstIndexForReservedLane.Length > straightenedCurrentLane && firstIndexForReservedLane[straightenedCurrentLane] > currentIndex)
-                    {
-                        // Skip across reserved lane
-                        ++straightenedCurrentLane;
-                    }
 
                     int lookAheadLane = currentLane;
                     RevisionGraphSegment segmentOrAncestor = currentRow.FirstParentOrSelf(revisionGraphSegment);
@@ -1015,9 +1059,10 @@ public class RevisionGraph : IRevisionGraphRowProvider
                         IRevisionGraphRow nextRow = localOrderedRowCache[currentIndex + 1];
                         int nextLane = nextRow.GetLaneForSegment(segmentOrAncestor).Index;
                         int deltaNext = currentLane - nextLane;
-                        if (nextLane >= 0 && Math.Sign(deltaNext) == Math.Sign(deltaPrev) && Math.Abs(deltaNext + deltaPrev) >= 3 && !IsPrevLaneDiagonal(Math.Sign(deltaPrev)) && !IsNextLaneDiagonal())
+                        int moveBy = deltaNext < 0 ? -deltaNext : deltaPrev;
+                        if (nextLane >= 0 && Math.Sign(deltaNext) == Math.Sign(deltaPrev) && Math.Abs(deltaNext + deltaPrev) >= 3 && !IsPrevLaneDiagonal(Math.Sign(deltaPrev)) && !IsNextLaneDiagonal()
+                            && currentRow.LaneMayBeMoved(currentLane, moveBy))
                         {
-                            int moveBy = deltaNext < 0 ? -deltaNext : deltaPrev;
                             currentRow.MoveLanesRight(currentLane, moveBy);
                             currentLane += moveBy;
                             moved = true;
@@ -1095,7 +1140,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
                                 return false;
                             }
 
-                            if (!endRow.LaneMayBeMoved(endLane.Index))
+                            if (!endRow.LaneMayBeMoved(endLane.Index, moveBy))
                             {
                                 return false;
                             }
@@ -1171,6 +1216,14 @@ public class RevisionGraph : IRevisionGraphRowProvider
         // is furthest counter-clockwise in the graph.
         void SelectSegmentsInReservedLane()
         {
+            // Undo the previous selection, which may be outdated by changed reserved lanes.
+            // Swap the list instead of clearing it, because Clear() may replace it concurrently.
+            foreach (RevisionGraphSegment segment in Interlocked.Exchange(ref _segmentsSelectedForReservedLane, []))
+            {
+                segment.ReservedLaneIndex = int.MaxValue;
+                segment.MayUseReservedLane = false;
+            }
+
             if (_firstIndexForReservedLane.Length == 0)
             {
                 return;
@@ -1183,17 +1236,34 @@ public class RevisionGraph : IRevisionGraphRowProvider
                 .ToDictionary(x => orderedNodesCache[x.firstRowIndex], x => x.lane);
 
             List<RevisionGraphSegment> mergesFromReservedLane = [];
+            Dictionary<RevisionGraphSegment, int> childRowIndexByMerge = [];
             int workRowIndex = -1;
             int headRowIndex = -1;
             int maxIndex = Math.Min(orderedNodesCount, _firstIndexForReservedLane.Max() + 1);
+
+            // The reserved lane of the nodes, also of those which inherit it along the first parent chain (like the row loop does)
+            Dictionary<int, int> reservedLaneByRowIndex = [];
+            Dictionary<RevisionGraphRevision, int> inheritedLaneByRevision = [];
             for (int i = 0; i < maxIndex; ++i)
             {
                 RevisionGraphRevision revision = orderedNodesCache[i];
-                foreach (RevisionGraphSegment segment in revision.GetStartSegments())
+                RevisionGraphSegment[] startSegments = revision.GetStartSegments();
+                if (reservedLaneForIndex.TryGetValue(i, out int reservedLane) || inheritedLaneByRevision.TryGetValue(revision, out reservedLane))
+                {
+                    reservedLaneByRowIndex[i] = reservedLane;
+                    if (startSegments.Length > 0)
+                    {
+                        RevisionGraphRevision firstParent = startSegments[0].Parent;
+                        inheritedLaneByRevision[firstParent] = Math.Min(reservedLane, inheritedLaneByRevision.GetValueOrDefault(firstParent, int.MaxValue));
+                    }
+                }
+
+                foreach (RevisionGraphSegment segment in startSegments)
                 {
                     if (laneForReservedRevision.ContainsKey(segment.Parent) && segment.IsIncomingMerge)
                     {
                         mergesFromReservedLane.Add(segment);
+                        childRowIndexByMerge[segment] = i;
                     }
                 }
 
@@ -1214,7 +1284,7 @@ public class RevisionGraph : IRevisionGraphRowProvider
                 RevisionGraphSegment[] segments = mergesFromReservedLane
                     .Where(s => laneForReservedRevision[s.Parent] == lane
                         && // ignore merges from one row to the next: they cross lanes without occupying any lane
-                            orderedNodesCache[orderedNodesCache.IndexOf(s.Child) + 1] != s.Parent)
+                            orderedNodesCache[childRowIndexByMerge[s] + 1] != s.Parent)
                     .ToArray();
 
                 if (workRowIndex != -1 && headRowIndex != -1 && _firstIndexForReservedLane[lane] == headRowIndex && segments.Length == 0)
@@ -1232,18 +1302,21 @@ public class RevisionGraph : IRevisionGraphRowProvider
                     foreach (RevisionGraphSegment segment in segments)
                     {
                         segment.MayUseReservedLane = true;
+                        _segmentsSelectedForReservedLane.Add(segment);
                     }
                 }
                 else if (segments.Length > 0)
                 {
                     // Allow segment with most counter-clockwise child node
-                    segments.MinBy(Key)!.ReservedLaneIndex = lane;
+                    RevisionGraphSegment segment = segments.MinBy(Key)!;
+                    segment.ReservedLaneIndex = lane;
+                    _segmentsSelectedForReservedLane.Add(segment);
                 }
 
                 int Key(RevisionGraphSegment segment)
                 {
-                    int childRowIndex = orderedNodesCache.IndexOf(segment.Child);
-                    if (reservedLaneForIndex.TryGetValue(childRowIndex, out int laneForChild) && laneForChild < lane)
+                    int childRowIndex = childRowIndexByMerge[segment];
+                    if (reservedLaneByRowIndex.TryGetValue(childRowIndex, out int laneForChild) && laneForChild < lane)
                     {
                         // Child lane is to the left: Prefer lower rows
                         return -childRowIndex;
