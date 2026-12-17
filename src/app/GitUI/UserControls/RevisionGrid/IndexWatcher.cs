@@ -17,6 +17,8 @@ public class IndexChangedEventArgs : EventArgs
 
 public sealed class IndexWatcher : IDisposable
 {
+    private const string IndexFileName = "index";
+
     public event EventHandler<IndexChangedEventArgs>? Changed;
 
     private readonly IGitUICommandsSource _uICommandsSource;
@@ -70,7 +72,7 @@ public sealed class IndexWatcher : IDisposable
                 _gitDirPath = Module.WorkingDirGitDir;
 
                 GitIndexWatcher.Path = _gitDirPath;
-                GitIndexWatcher.Filter = "index";
+                GitIndexWatcher.Filter = IndexFileName;
                 GitIndexWatcher.NotifyFilter = NotifyFilters.CreationTime | NotifyFilters.LastWrite | NotifyFilters.FileName;
                 GitIndexWatcher.IncludeSubdirectories = false;
                 GitIndexWatcher.EnableRaisingEvents = _enabled;
@@ -142,7 +144,13 @@ public sealed class IndexWatcher : IDisposable
         DateTime lastWriteTimeUtc = File.GetLastWriteTimeUtc(e.FullPath);
         if (lastWriteTimeUtc == _missingFileTimeUtc)
         {
-            lastWriteTimeUtc = Directory.GetLastWriteTimeUtc(Path.GetDirectoryName(e.FullPath)!);
+            string? directory = Path.GetDirectoryName(e.FullPath);
+            if (directory is null)
+            {
+                return;
+            }
+
+            lastWriteTimeUtc = Directory.GetLastWriteTimeUtc(directory);
         }
 
         // Compare and set atomically with Reset(), else a stale notification can set the state after Reset() cleared it.
@@ -167,18 +175,14 @@ public sealed class IndexWatcher : IDisposable
         // Wait for the baseline; if the capture raced with the rewrite and stored null, re-capture the now-stable index once.
         byte[]? hashAtReset = null;
         Task? capture;
+        bool hashIsPostChange = false;
         lock (_syncRoot)
         {
             capture = _indexContentHashCapture;
         }
 
-        for (int captureCount = 0; ; ++captureCount)
+        for (int captureCount = 0; capture is not null && hashAtReset is null && captureCount < 2; ++captureCount)
         {
-            if (capture is null)
-            {
-                break;
-            }
-
             // The FileSystemWatcher events run on the thread pool, so waiting here cannot deadlock the UI thread
 #pragma warning disable VSTHRD002 // Avoid problematic synchronous waits
             capture.Wait(_captureTimeout);
@@ -186,18 +190,21 @@ public sealed class IndexWatcher : IDisposable
             lock (_syncRoot)
             {
                 hashAtReset = _indexContentHashAtReset;
-                if (hashAtReset is not null || captureCount >= 1)
+                if (hashAtReset is null && captureCount == 0)
                 {
-                    break;
+                    // The capture raced with the rewrite and stored null, so re-capture the now-stable index
+                    CaptureIndexContentHash();
+                    capture = _indexContentHashCapture;
+                    hashIsPostChange = true;
                 }
-
-                // The capture raced with the rewrite and stored null, so re-capture the now-stable index
-                CaptureIndexContentHash();
-                capture = _indexContentHashCapture;
             }
         }
 
-        if (hashAtReset is not null && ReadIndexContentHash(e.FullPath) is byte[] hash && hash.AsSpan().SequenceEqual(hashAtReset))
+        // The re-captured hash is of the index after the change which made the initial capture fail, so it cannot
+        // prove that the entries are unchanged: a concurrent change which raced with the self-induced rewrite would
+        // compare equal and be swallowed. The pre-change hash is not reliably available, the failed read may have
+        // read either the old or the new file after the rename over, so report the notification conservatively.
+        if (!hashIsPostChange && hashAtReset is not null && ReadIndexContentHash(e.FullPath) is byte[] hash && hash.AsSpan().SequenceEqual(hashAtReset))
         {
             return;
         }
@@ -210,7 +217,7 @@ public sealed class IndexWatcher : IDisposable
         // Git writes "index.lock" and renames it over "index", which raises no Changed event for "index".
         // The Filter also matches renames away from "index", which are not index updates.
         // Handle it like a change, so that the same filtering of notifications applies.
-        if (e.Name == "index")
+        if (e.Name == IndexFileName)
         {
             gitIndexWatcher_Changed(sender, e);
         }
@@ -280,7 +287,7 @@ public sealed class IndexWatcher : IDisposable
             return;
         }
 
-        string indexPath = Path.Join(_gitDirPath, "index");
+        string indexPath = Path.Join(_gitDirPath, IndexFileName);
         int generation = _generation;
 
         // Only the file system data is read synchronously, it identifies the version of the index which is hashed asynchronously.
@@ -459,8 +466,9 @@ public sealed class IndexWatcher : IDisposable
             return null;
         }
 
-        // Validate the trailing SHA-1 checksum, which git uses to detect a corrupt index; a mismatch means the index is invalid
-        using IncrementalHash indexChecksum = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        // Validate the trailing SHA-1 checksum, which git uses to detect a corrupt index; a mismatch means the index is invalid.
+        // SHA-1 is mandated by the git index file format (integrity, not a security control), so the weak-hash warning is suppressed.
+        using IncrementalHash indexChecksum = IncrementalHash.CreateHash(HashAlgorithmName.SHA1); // NOSONAR S4790
         indexChecksum.AppendData(index[..^checksumLength]);
         if (!indexChecksum.GetHashAndReset().AsSpan().SequenceEqual(entries))
         {
@@ -526,7 +534,7 @@ public sealed class IndexWatcher : IDisposable
     {
         try
         {
-            if (File.GetLastWriteTimeUtc(Path.Join(gitDirPath, "index")) > sinceUtc
+            if (File.GetLastWriteTimeUtc(Path.Join(gitDirPath, IndexFileName)) > sinceUtc
                 || File.GetLastWriteTimeUtc(Path.Join(gitDirPath, "HEAD")) > sinceUtc
                 || File.GetLastWriteTimeUtc(Path.Join(gitCommonDirPath, "packed-refs")) > sinceUtc)
             {
@@ -568,7 +576,7 @@ public sealed class IndexWatcher : IDisposable
     {
         public DateTime LastResetUtc => indexWatcher._lastResetUtc;
 
-        public bool IndexChanged => indexWatcher.IndexChanged;
+        public bool IsIndexChanged => indexWatcher.IndexChanged;
 
         public static byte[]? GetIndexContentHash(byte[] index) => IndexWatcher.GetIndexContentHash(index);
 
@@ -576,10 +584,26 @@ public sealed class IndexWatcher : IDisposable
             => IndexWatcher.HasChangedSince(gitDirPath, gitCommonDirPath, sinceUtc);
 
         public void RaiseChanged(string fullPath)
-            => indexWatcher.fileSystemWatcher_Changed(indexWatcher, new FileSystemEventArgs(WatcherChangeTypes.Changed, Path.GetDirectoryName(fullPath)!, Path.GetFileName(fullPath)));
+        {
+            string? directory = Path.GetDirectoryName(fullPath);
+            if (directory is null)
+            {
+                return;
+            }
+
+            indexWatcher.fileSystemWatcher_Changed(indexWatcher, new FileSystemEventArgs(WatcherChangeTypes.Changed, directory, Path.GetFileName(fullPath)));
+        }
 
         public void RaiseIndexChanged()
-            => indexWatcher.gitIndexWatcher_Changed(indexWatcher, new FileSystemEventArgs(WatcherChangeTypes.Changed, indexWatcher._gitDirPath!, "index"));
+        {
+            string? gitDirPath = indexWatcher._gitDirPath;
+            if (gitDirPath is null)
+            {
+                return;
+            }
+
+            indexWatcher.gitIndexWatcher_Changed(indexWatcher, new FileSystemEventArgs(WatcherChangeTypes.Changed, gitDirPath, IndexFileName));
+        }
 
         public bool WaitForIndexContentHashAtReset(TimeSpan timeout)
         {
