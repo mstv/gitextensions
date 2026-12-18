@@ -274,8 +274,6 @@ public static partial class AppSettings
         set => WriteStringRegValue("CascadeShellMenuItems", value);
     }
 
-    public static BooleanSetting TemporaryLabelsEnabled { get; } = new(FileStatusSettingsPath, nameof(TemporaryLabelsEnabled), defaultValue: true);
-
     public static string SshPath
     {
         get => ReadStringRegValue("gitssh", "");
